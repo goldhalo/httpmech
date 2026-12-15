@@ -92,6 +92,7 @@ struct ResponseWriter::Impl {
     bool                   no_body  = false;   ///< HEAD：算长度但不发体
     bool                   chunked  = false;   ///< 已切 chunked 流式
     bool                   stream_ended = false;
+    bool                   deferred = false;   ///< 已通过 defer() 交给 AsyncResponse
 
     // --- 异步响应体（阶段 2）---
     BodyProviderSpec provider_spec;
@@ -119,6 +120,7 @@ struct ResponseWriter::Impl {
         no_body  = head_request;
         chunked  = false;
         stream_ended = false;
+        deferred = false;
 
         provider_spec         = BodyProviderSpec{};
         provider_active       = false;
@@ -132,6 +134,61 @@ struct ResponseWriter::Impl {
         completion_fired      = false;
     }
 };
+
+// =============================================================================
+//  异步响应句柄的内部状态
+// =============================================================================
+
+struct AsyncResponse::Impl {
+    std::mutex mu;
+    std::weak_ptr<detail::ServerSession> session;
+
+    Status       status = Status::ok;
+    std::uint16_t code  = 200;
+    std::string  reason;
+    Headers      headers;
+    std::string  body;
+    BodyProviderSpec provider_spec;
+    bool         provider_set = false;
+    std::size_t  body_bytes   = 0;
+
+    bool end_called = false;
+    bool aborted    = false;
+    bool cancelled  = false;   ///< 连接已关/超时/被 session 取消
+    bool wire_sent  = false;   ///< io 线程已完成提交
+
+    void cancel() noexcept
+    {
+        try {
+            std::lock_guard<std::mutex> lk(mu);
+            cancelled = true;
+        } catch (...) {
+        }
+    }
+
+    void mark_wire_sent() noexcept
+    {
+        try {
+            std::lock_guard<std::mutex> lk(mu);
+            wire_sent = true;
+        } catch (...) {
+        }
+    }
+};
+
+namespace detail {
+
+struct AsyncSnapshot {
+    Status            status = Status::ok;
+    std::uint16_t     code   = 200;
+    std::string       reason;
+    Headers           headers;
+    std::string       body;
+    BodyProviderSpec  provider_spec;
+    std::size_t       body_bytes = 0;
+};
+
+} // namespace detail
 
 // =============================================================================
 //  服务端内部状态
@@ -253,9 +310,10 @@ public:
         if (m_closed.load(std::memory_order_relaxed)) {
             return;
         }
-        if (m_provider_active_flag.load(std::memory_order_acquire)) {
-            // 异步响应体还没发完：暂停读，否则 pipelining 的下一条请求会
-            // 在 provider 状态机还没收尾时进来。由 finish_provider() 恢复。
+        if (m_provider_active_flag.load(std::memory_order_acquire) ||
+            m_async_pending_flag.load(std::memory_order_acquire)) {
+            // 异步响应（体）还没结束：暂停读，避免 pipelining 的下一条请求
+            // 在响应状态机收尾前进来。由 finish_provider()/complete_async() 恢复。
             m_read_suspended = true;
             return;
         }
@@ -299,6 +357,11 @@ public:
             m_writer.provider_active = false;
             m_provider_active_flag.store(false, std::memory_order_release);
         }
+        if (m_async_pending_flag.exchange(false, std::memory_order_acq_rel)) {
+            auto st = std::move(m_async_state);
+            if (st) { st->cancel(); }
+            fire_completion(false);
+        }
         if (m_ws) {
             m_ws->on_transport_closed();
         }
@@ -324,8 +387,17 @@ public:
             m_busy.load(std::memory_order_acquire)) {
             return;
         }
-        // 异步响应体正在发送时，连接既不空闲也不该被 idle 超时掐断。
+        // 异步响应体 / 异步响应正在等待业务线程时，连接既不空闲也不该被
+        // idle/body 超时掐断；异步响应有自己的 async_timeout。
         if (m_provider_active_flag.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (m_async_pending_flag.load(std::memory_order_acquire)) {
+            const auto at = m_owner->cfg.async_timeout;
+            const auto start = m_async_start_ns.load(std::memory_order_relaxed);
+            if (at.count() > 0 && start != 0 && now_ns_v() - start > to_ns_v(at)) {
+                close_now();
+            }
             return;
         }
         if (m_is_ws.load(std::memory_order_acquire)) {
@@ -423,6 +495,7 @@ public:
 
 private:
     friend class httpmech::ResponseWriter;   // 流式响应直接调 start/send_stream_chunk
+    friend class httpmech::AsyncResponse;    // 异步响应句柄完成/放弃响应
     friend class httpmech::DataSink;         // DataSink::write/writable/done 转到这里
 
     static constexpr std::size_t kReadChunk      = 16 * 1024;
@@ -459,6 +532,13 @@ private:
     void finish_provider(bool ok);
     void fire_completion(bool ok);
 
+    // --- 异步响应（业务线程完成响应）---
+    std::shared_ptr<httpmech::AsyncResponse> defer_response();
+    void complete_async(AsyncSnapshot snap);
+    void abort_async();
+    /// 响应/状态机收尾后恢复读（若有已缓冲的流水线请求先继续解析）。
+    void maybe_resume_read();
+
     std::shared_ptr<HttpServer::Impl> m_owner;
     std::shared_ptr<netmech::Conn>    m_conn;
     netmech::Address                  m_peer;
@@ -490,8 +570,15 @@ private:
     /// sweeper 线程只读原子量，不直接碰 m_writer（避免数据竞争）。
     std::atomic<bool> m_provider_active_flag{false};
     std::atomic<bool> m_provider_pump_scheduled{false};
-    /// io 线程专用：on_read 因异步发送暂停过，由 finish_provider 恢复。
+    /// io 线程专用：on_read 因异步发送暂停过，由 finish_provider() 恢复。
     bool              m_read_suspended = false;
+
+    /// 异步响应（ResponseWriter::defer）：io 线程写 m_async_state，
+    /// sweeper 读原子量；AsyncResponse 持有 state 的 shared_ptr 并加锁读写影子状态。
+    std::shared_ptr<httpmech::AsyncResponse::Impl> m_async_state;
+    std::atomic<bool>         m_async_pending_flag{false};
+    std::atomic<std::int64_t> m_async_start_ns{0};
+    bool                      m_defer_allowed = false;
 
     /// 应用回调正在执行（io 线程置位、sweeper 读 —— 必须原子）。
     /// 非原子时 sweeper 会读到陈旧的 false，把**正在长处理**的连接判成空闲
@@ -722,9 +809,10 @@ void ServerSession::pump()
             }
             if (m_closed.load(std::memory_order_relaxed) ||
                 m_close_after_all.load(std::memory_order_acquire) ||
-                m_provider_active_flag.load(std::memory_order_acquire)) {
-                // 异步响应体还没发完：此时解析器尚未 reset，继续 next() 会
-                // 把同一条消息反复派发。等 finish_provider() 复位后再读。
+                m_provider_active_flag.load(std::memory_order_acquire) ||
+                m_async_pending_flag.load(std::memory_order_acquire)) {
+                // 异步响应体/异步响应还没发完：此时解析器尚未 reset，继续 next()
+                // 会把同一条消息反复派发。等收尾后再读。
                 return;
             }
             break;
@@ -743,7 +831,8 @@ void ServerSession::pump()
             dispatch_stream_events({}, true);
             if (m_closed.load(std::memory_order_relaxed) ||
                 m_close_after_all.load(std::memory_order_acquire) ||
-                m_provider_active_flag.load(std::memory_order_acquire)) {
+                m_provider_active_flag.load(std::memory_order_acquire) ||
+                m_async_pending_flag.load(std::memory_order_acquire)) {
                 return;
             }
             break;
@@ -769,7 +858,17 @@ void ServerSession::dispatch_aggregate()
 
     if (m_owner->handler) {
         ResponseWriter out{&m_writer};
-        m_owner->handler->on_request(req, out);
+        m_defer_allowed = true;
+        try {
+            m_owner->handler->on_request(req, out);
+        } catch (...) {
+            m_defer_allowed = false;
+            throw;
+        }
+        m_defer_allowed = false;
+    }
+    if (m_async_pending_flag.load(std::memory_order_acquire)) {
+        return;   // 响应已移交 AsyncResponse，等业务线程 end()/abort()
     }
     finish_writer(req.keep_alive);
 }
@@ -809,10 +908,21 @@ void ServerSession::dispatch_stream_events(span<const std::uint8_t> body, bool i
 
     if (m_owner->handler) {
         ResponseWriter out{&m_writer};
-        m_owner->handler->on_body_end(req, out);
+        m_defer_allowed = true;
+        try {
+            m_owner->handler->on_body_end(req, out);
+        } catch (...) {
+            m_defer_allowed = false;
+            throw;
+        }
+        m_defer_allowed = false;
+    }
+    if (m_async_pending_flag.load(std::memory_order_acquire)) {
+        return;   // 响应已移交 AsyncResponse；m_stream_headers_done 留到收尾时复位
     }
     finish_writer(req.keep_alive);
-    if (!m_provider_active_flag.load(std::memory_order_acquire)) {
+    if (!m_provider_active_flag.load(std::memory_order_acquire) &&
+        !m_async_pending_flag.load(std::memory_order_acquire)) {
         m_stream_headers_done = false;
     }
 }
@@ -1296,9 +1406,128 @@ void ServerSession::finish_provider(bool ok)
     }
 
     reset_for_next_request(true);
-    if (m_read_suspended) {
-        m_read_suspended = false;
-        if (!start_read()) { close_now(); }
+    maybe_resume_read();
+}
+
+// =============================================================================
+//  异步响应（ResponseWriter::defer() + AsyncResponse）
+// =============================================================================
+
+std::shared_ptr<httpmech::AsyncResponse> ServerSession::defer_response()
+{
+    if (!m_defer_allowed || m_writer.deferred || m_writer.sent || m_writer.aborted ||
+        m_writer.ended || m_writer.upgraded ||
+        m_closed.load(std::memory_order_relaxed) ||
+        m_async_pending_flag.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+
+    auto st = std::make_shared<httpmech::AsyncResponse::Impl>();
+    st->session       = weak_from_this();
+    st->status        = m_writer.status;
+    st->code          = m_writer.code;
+    st->reason        = m_writer.reason;
+    st->headers       = m_writer.headers;
+    st->body          = m_writer.body;
+    st->provider_spec = m_writer.provider_spec;
+    st->provider_set  = static_cast<bool>(m_writer.provider_spec.provider);
+    st->body_bytes    = m_writer.body.size();
+
+    m_async_state = st;
+    m_writer.deferred = true;
+    m_async_start_ns.store(now_ns_v(), std::memory_order_relaxed);
+    m_async_pending_flag.store(true, std::memory_order_release);
+    return std::shared_ptr<httpmech::AsyncResponse>(new httpmech::AsyncResponse(st));
+}
+
+void ServerSession::complete_async(AsyncSnapshot snap)
+{
+    if (m_closed.load(std::memory_order_acquire) ||
+        !m_async_pending_flag.load(std::memory_order_acquire)) {
+        if (m_async_state) {
+            auto st = std::move(m_async_state);
+            if (st) { st->cancel(); }
+        }
+        return;
+    }
+
+    auto st = std::move(m_async_state);
+
+    m_writer.status      = snap.status;
+    m_writer.code        = snap.code;
+    m_writer.reason      = std::move(snap.reason);
+    m_writer.headers     = std::move(snap.headers);
+    m_writer.provider_spec = std::move(snap.provider_spec);
+    if (m_writer.provider_spec.provider) {
+        m_writer.body.clear();
+        m_writer.body_bytes_total = 0;
+    } else {
+        m_writer.body = std::move(snap.body);
+        m_writer.body_bytes_total = snap.body_bytes;
+    }
+    m_writer.deferred = false;
+    m_writer.ended    = true;
+
+    const bool keep = (m_writer.request != nullptr) && m_writer.request->keep_alive;
+    finish_writer(keep);
+
+    m_async_pending_flag.store(false, std::memory_order_release);
+    m_async_start_ns.store(0, std::memory_order_relaxed);
+    if (st) { st->mark_wire_sent(); }
+    maybe_resume_read();
+}
+
+void ServerSession::abort_async()
+{
+    if (!m_async_pending_flag.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (m_closed.load(std::memory_order_relaxed)) {
+        if (m_async_pending_flag.exchange(false, std::memory_order_acq_rel)) {
+            auto st = std::move(m_async_state);
+            if (st) { st->cancel(); }
+            fire_completion(false);
+        }
+        return;
+    }
+    close_now();
+}
+
+void ServerSession::maybe_resume_read()
+{
+    if (!m_conn || m_closed.load(std::memory_order_acquire) ||
+        m_close_after_all.load(std::memory_order_acquire) ||
+        m_is_ws.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (m_provider_active_flag.load(std::memory_order_acquire) ||
+        m_async_pending_flag.load(std::memory_order_acquire)) {
+        m_read_suspended = true;
+        return;
+    }
+    m_read_suspended = false;
+
+    // 同一批读入里可能还缓存着 pipelining 的下一条请求：先解析掉再续读。
+    if (m_parser.pending() > 0) {
+        const bool was_busy = m_busy.exchange(true, std::memory_order_acq_rel);
+        try {
+            pump();
+        } catch (...) {
+            if (!was_busy) m_busy.store(false, std::memory_order_release);
+            close_now();
+            return;
+        }
+        if (!was_busy) m_busy.store(false, std::memory_order_release);
+        if (m_closed.load(std::memory_order_acquire) ||
+            m_close_after_all.load(std::memory_order_acquire) ||
+            m_is_ws.load(std::memory_order_acquire) ||
+            m_provider_active_flag.load(std::memory_order_acquire) ||
+            m_async_pending_flag.load(std::memory_order_acquire)) {
+            return;
+        }
+    }
+    if (!start_read()) {
+        close_now();
     }
 }
 
@@ -1615,6 +1844,214 @@ std::uint64_t HttpServer::protocol_errors_total() const noexcept
 }
 
 // =============================================================================
+//  AsyncResponse
+// =============================================================================
+
+AsyncResponse::AsyncResponse(std::shared_ptr<Impl> impl) noexcept
+    : m_impl(std::move(impl))
+{
+}
+
+AsyncResponse::~AsyncResponse()
+{
+    if (!m_impl) { return; }
+    bool pending = false;
+    try {
+        std::lock_guard<std::mutex> lk(m_impl->mu);
+        pending = !m_impl->end_called && !m_impl->aborted && !m_impl->cancelled;
+    } catch (...) {
+        return;
+    }
+    if (pending) { abort(); }
+}
+
+void AsyncResponse::set_status(Status s, std::string_view reason)
+{
+    set_status(static_cast<std::uint16_t>(s), reason);
+}
+
+void AsyncResponse::set_status(std::uint16_t code, std::string_view reason)
+{
+    if (!m_impl) { return; }
+    std::lock_guard<std::mutex> lk(m_impl->mu);
+    if (m_impl->end_called || m_impl->aborted || m_impl->cancelled) { return; }
+    m_impl->status = status_from(code);
+    m_impl->code   = code;
+    if (reason.find_first_of("\r\n") != std::string_view::npos) {
+        m_impl->reason.clear();
+        return;
+    }
+    m_impl->reason.assign(reason);
+}
+
+void AsyncResponse::set_header(std::string_view name, std::string_view value)
+{
+    if (!m_impl) { return; }
+    std::lock_guard<std::mutex> lk(m_impl->mu);
+    if (m_impl->end_called || m_impl->aborted || m_impl->cancelled) { return; }
+    if (name.empty() || name.find_first_of("\r\n:") != std::string_view::npos) { return; }
+    if (value.find_first_of("\r\n") != std::string_view::npos) { return; }
+    m_impl->headers.set(name, value);
+}
+
+void AsyncResponse::add_header(std::string_view name, std::string_view value)
+{
+    if (!m_impl) { return; }
+    std::lock_guard<std::mutex> lk(m_impl->mu);
+    if (m_impl->end_called || m_impl->aborted || m_impl->cancelled) { return; }
+    if (name.empty() || name.find_first_of("\r\n:") != std::string_view::npos) { return; }
+    if (value.find_first_of("\r\n") != std::string_view::npos) { return; }
+    m_impl->headers.add(name, value);
+}
+
+bool AsyncResponse::write(span<const std::uint8_t> data)
+{
+    if (!m_impl) { return false; }
+    std::lock_guard<std::mutex> lk(m_impl->mu);
+    if (m_impl->end_called || m_impl->aborted || m_impl->cancelled || m_impl->provider_set) {
+        return false;
+    }
+    if (!data.empty()) {
+        m_impl->body.append(reinterpret_cast<const char*>(data.data()), data.size());
+    }
+    m_impl->body_bytes += data.size();
+    return true;
+}
+
+bool AsyncResponse::write(std::string_view text)
+{
+    return write(span<const std::uint8_t>{
+        reinterpret_cast<const std::uint8_t*>(text.data()), text.size()});
+}
+
+void AsyncResponse::set_body_provider(BodyProviderSpec spec)
+{
+    if (!m_impl) { return; }
+    std::lock_guard<std::mutex> lk(m_impl->mu);
+    if (m_impl->end_called || m_impl->aborted || m_impl->cancelled ||
+        !spec.provider || m_impl->provider_set || !m_impl->body.empty()) {
+        return;
+    }
+    m_impl->provider_spec = std::move(spec);
+    m_impl->provider_set  = true;
+}
+
+void AsyncResponse::end()
+{
+    if (!m_impl) { return; }
+    detail::AsyncSnapshot snap;
+    std::shared_ptr<detail::ServerSession> session;
+    {
+        std::lock_guard<std::mutex> lk(m_impl->mu);
+        if (m_impl->end_called || m_impl->aborted || m_impl->cancelled) { return; }
+        m_impl->end_called = true;
+        snap.status        = m_impl->status;
+        snap.code          = m_impl->code;
+        snap.reason        = std::move(m_impl->reason);
+        snap.headers       = std::move(m_impl->headers);
+        snap.body          = std::move(m_impl->body);
+        snap.provider_spec = std::move(m_impl->provider_spec);
+        snap.body_bytes    = m_impl->body_bytes;
+        session            = m_impl->session.lock();
+    }
+    if (!session) { return; }
+    auto conn = session->conn_snapshot();
+    if (!conn) { return; }
+    auto sp = std::make_shared<detail::AsyncSnapshot>(std::move(snap));
+    conn->post([session, sp]() mutable {
+        if (session) {
+            session->complete_async(std::move(*sp));
+        }
+    }, false);
+}
+
+void AsyncResponse::end_status(Status s, std::string_view text)
+{
+    set_status(s);
+    if (!text.empty()) {
+        set_content_type("text/plain; charset=utf-8");
+        write(text);
+    }
+    end();
+}
+
+void AsyncResponse::abort() noexcept
+{
+    if (!m_impl) { return; }
+    std::shared_ptr<detail::ServerSession> session;
+    try {
+        std::lock_guard<std::mutex> lk(m_impl->mu);
+        if (m_impl->end_called || m_impl->aborted || m_impl->cancelled) { return; }
+        m_impl->aborted = true;
+        session = m_impl->session.lock();
+    } catch (...) {
+        return;
+    }
+    if (!session) { return; }
+    try {
+        auto conn = session->conn_snapshot();
+        if (!conn) { return; }
+        conn->post([session]() { session->abort_async(); }, false);
+    } catch (...) {
+    }
+}
+
+bool AsyncResponse::valid() const noexcept
+{
+    if (!m_impl) { return false; }
+    try {
+        std::lock_guard<std::mutex> lk(m_impl->mu);
+        return !m_impl->end_called && !m_impl->aborted && !m_impl->cancelled;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool AsyncResponse::done() const noexcept
+{
+    if (!m_impl) { return true; }
+    try {
+        std::lock_guard<std::mutex> lk(m_impl->mu);
+        return m_impl->end_called || m_impl->aborted || m_impl->cancelled;
+    } catch (...) {
+        return true;
+    }
+}
+
+bool AsyncResponse::headers_sent() const noexcept
+{
+    if (!m_impl) { return false; }
+    try {
+        std::lock_guard<std::mutex> lk(m_impl->mu);
+        return m_impl->end_called || m_impl->wire_sent;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::uint16_t AsyncResponse::status_code() const noexcept
+{
+    if (!m_impl) { return 0; }
+    try {
+        std::lock_guard<std::mutex> lk(m_impl->mu);
+        return m_impl->code;
+    } catch (...) {
+        return 0;
+    }
+}
+
+std::size_t AsyncResponse::body_bytes() const noexcept
+{
+    if (!m_impl) { return 0; }
+    try {
+        std::lock_guard<std::mutex> lk(m_impl->mu);
+        return m_impl->body_bytes;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// =============================================================================
 //  ResponseWriter
 // =============================================================================
 
@@ -1625,6 +2062,9 @@ void ResponseWriter::set_status(Status s, std::string_view reason)
 
 void ResponseWriter::set_status(std::uint16_t code, std::string_view reason)
 {
+    if (m_impl->deferred) {
+        return;   // 已移交 AsyncResponse
+    }
     if (m_impl->sent) {
         return;   // 头已发出：修改对线路无影响，与 headers_sent() 文档对齐（m3）
     }
@@ -1643,6 +2083,9 @@ void ResponseWriter::set_status(std::uint16_t code, std::string_view reason)
 
 void ResponseWriter::set_header(std::string_view name, std::string_view value)
 {
+    if (m_impl->deferred) {
+        return;
+    }
     if (m_impl->sent) {
         return;   // 头已发出（m3）
     }
@@ -1659,6 +2102,9 @@ void ResponseWriter::set_header(std::string_view name, std::string_view value)
 
 void ResponseWriter::add_header(std::string_view name, std::string_view value)
 {
+    if (m_impl->deferred) {
+        return;
+    }
     if (m_impl->sent) {
         return;   // 头已发出（m3）
     }
@@ -1673,7 +2119,7 @@ void ResponseWriter::add_header(std::string_view name, std::string_view value)
 
 bool ResponseWriter::write(span<const std::uint8_t> data)
 {
-    if (m_impl->aborted || m_impl->stream_ended) {
+    if (m_impl->deferred || m_impl->aborted || m_impl->stream_ended) {
         return false;
     }
     if (m_impl->provider_spec.provider) {
@@ -1714,6 +2160,9 @@ bool ResponseWriter::write(std::string_view text)
 
 void ResponseWriter::end()
 {
+    if (m_impl->deferred) {
+        return;
+    }
     if (m_impl->chunked) {
         m_impl->session->finish_stream_response();
         m_impl->ended = true;
@@ -1758,10 +2207,16 @@ std::size_t ResponseWriter::body_bytes() const noexcept
 
 void ResponseWriter::set_body_provider(BodyProviderSpec spec)
 {
-    if (m_impl->sent || m_impl->aborted || !spec.provider) {
+    if (m_impl->deferred || m_impl->sent || m_impl->aborted || !spec.provider) {
         return;   // 头已发出（或无效）就退回普通响应
     }
     m_impl->provider_spec = std::move(spec);
+}
+
+std::shared_ptr<AsyncResponse> ResponseWriter::defer()
+{
+    if (!m_impl || !m_impl->session) { return nullptr; }
+    return m_impl->session->defer_response();
 }
 
 void ResponseWriter::set_completion_hook_(
@@ -1796,6 +2251,9 @@ void DataSink::done() noexcept
 
 void ResponseWriter::abort() noexcept
 {
+    if (m_impl->deferred) {
+        return;   // 已移交 AsyncResponse，由其 abort() 负责
+    }
     m_impl->aborted = true;
     if (m_impl->session) {
         m_impl->session->close_now();
@@ -1804,7 +2262,7 @@ void ResponseWriter::abort() noexcept
 
 bool ResponseWriter::upgrade_websocket(WebSocketHandlers handlers, const WebSocketConfig* cfg)
 {
-    if (m_impl->sent || m_impl->aborted || m_impl->upgraded) {
+    if (m_impl->deferred || m_impl->sent || m_impl->aborted || m_impl->upgraded) {
         return false;
     }
     if (m_impl->session == nullptr || m_impl->request == nullptr) {

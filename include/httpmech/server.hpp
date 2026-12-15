@@ -52,6 +52,7 @@ namespace httpmech {
 
 class HttpServer;
 class Router;
+class AsyncResponse;
 struct ResponseSummary;
 namespace detail {
 class ServerSession;   ///< 内部：一条连接，见 src/server.cpp
@@ -62,7 +63,8 @@ class ServerSession;   ///< 内部：一条连接，见 src/server.cpp
 // =============================================================================
 
 /// 应用填响应用的句柄。**只有 `on_request` / `on_body_end` 的回调期间有效**，
-/// 别存下来跨回调用。
+/// 别存下来跨回调用；需要跨线程/跨回调完成响应时，在回调内调用 `defer()`
+/// 取得 `AsyncResponse` 句柄（可安全地移交给业务线程）。
 ///
 /// @par 必须 `end()`
 /// 每次进入 `on_request` 都必须以 `end()` 结束。没调用 `end()` 就返回，
@@ -161,6 +163,23 @@ public:
     /// 直接断连，不发响应。用于"这个连接我不想再理了"。
     void abort() noexcept;
 
+    /// 把本次响应转为**异步完成**，返回跨线程可用的响应句柄。
+    ///
+    /// @par 语义
+    ///  - 仅可在 `on_request()` / `on_body_end()` 回调内调用；同一请求只能调用一次。
+    ///  - 调用后本次回调返回时，库不会自动发送响应、不会补 500、不会复位连接；
+    ///    同时暂停读取下一条请求（HTTP/1.1 pipelining 不会把下一条请求提前派发）。
+    ///  - 调用方必须通过返回的 `AsyncResponse` 在任意线程调用 `end()` 或
+    ///    `abort()`；句柄析构时若仍未完成会自动 `abort()`（关闭连接，避免连接悬挂）。
+    ///  - `defer()` 之后原 `ResponseWriter` 的 set_*/write/end/abort 全部忽略，
+    ///    请只使用返回的句柄。`defer()` 之前已设置的 status/header/body/provider
+    ///    会带入异步句柄。
+    ///  - 失败（已 end/abort/升级、已有挂起响应、非允许回调阶段）返回 `nullptr`。
+    ///
+    /// @note 等待时长受 `ServerConfig::async_timeout` 限制；超时连接会被关闭，
+    ///       并触发一次未完成（ok=false）的完成钩子。
+    [[nodiscard]] std::shared_ptr<AsyncResponse> defer();
+
 private:
     friend class HttpServer;
     friend class Router;               ///< 注册 after 钩子的完成回调
@@ -174,6 +193,71 @@ private:
 
     explicit ResponseWriter(Impl* impl) noexcept : m_impl(impl) {}
     Impl* m_impl = nullptr;
+};
+
+// =============================================================================
+//  异步响应句柄（业务线程完成响应）
+// =============================================================================
+
+/// 由 `ResponseWriter::defer()` 返回的异步响应句柄。
+///
+/// @par 线程
+///  所有方法可在任意线程调用（内部互斥保护影子状态）；`end()` / `abort()`
+///  通过 `netmech::Conn::post()` 编组回连接 io 线程完成发送/关闭，
+///  不会在业务线程碰连接状态。
+///
+/// @par 语义
+///  - `set_status/set_header/add_header/write` 在 `end()` 前调用；`end()`
+///    之后修改被忽略。
+///  - `set_body_provider()` 可把已有的异步响应体通道接到异步句柄上：
+///    `end()` 时响应头与 provider 在 io 线程启动，支持大响应/流式输出。
+///  - `end()` 只提交一次；`abort()` 立即放弃响应并关闭连接。
+///  - `valid()` 表示句柄仍可写（尚未 `end/abort/取消`）；`done()` 表示已提交或已取消。
+///  - `status_code()` / `body_bytes()` 返回影子状态（提交后的统计以
+///    `ResponseSummary` 为准）。
+class HTTPMECH_API AsyncResponse {
+public:
+    AsyncResponse(const AsyncResponse&)            = delete;
+    AsyncResponse& operator=(const AsyncResponse&) = delete;
+
+    /// 未 `end()`/`abort()` 就析构时自动 abort（关闭连接），防止连接悬挂。
+    ~AsyncResponse();
+
+    void set_status(Status s, std::string_view reason = {});
+    void set_status(std::uint16_t code, std::string_view reason = {});
+
+    void set_header(std::string_view name, std::string_view value);
+    void add_header(std::string_view name, std::string_view value);
+    void set_content_type(std::string_view v) { set_header("Content-Type", v); }
+
+    /// 写入缓冲 body；已 end/abort/取消或已设置 body provider 时返回 false。
+    bool write(span<const std::uint8_t> data);
+    bool write(std::string_view text);
+
+    /// 设置异步响应体提供者（须在 end() 前、且尚未 write()）。
+    void set_body_provider(BodyProviderSpec spec);
+
+    /// 提交响应：内部投递到连接 io 线程发送。
+    void end();
+    void end_status(Status s, std::string_view text = {});
+
+    /// 放弃响应并关闭连接（幂等，不抛异常）。
+    void abort() noexcept;
+
+    [[nodiscard]] bool valid() const noexcept;
+    [[nodiscard]] bool done() const noexcept;
+    /// 已调用 end() 后为 true（逻辑提交；实际写线路在 io 线程完成）。
+    [[nodiscard]] bool headers_sent() const noexcept;
+    [[nodiscard]] std::uint16_t status_code() const noexcept;
+    [[nodiscard]] std::size_t body_bytes() const noexcept;
+
+private:
+    friend class ResponseWriter;
+    friend class detail::ServerSession;
+    struct Impl;
+    explicit AsyncResponse(std::shared_ptr<Impl> impl) noexcept;
+
+    std::shared_ptr<Impl> m_impl;
 };
 
 // =============================================================================
@@ -215,7 +299,12 @@ public:
     /// @param[in,out] req 请求视图，回调返回后失效。
     ///                    传**非 const 引用**是为了让处理器能挂
     ///                    `req.user`（见 `HttpRequest::user`），其它字段
-    ///                    视同只读。`before` 钩子与处理器拿到的是同一个对象。
+    ///                    视同只读。
+    /// @param[in]     out 响应写入器，**必须** 以 `out.end()` 结束（或调用
+    ///                    `out.defer()` 移交异步完成，之后回调应立即返回）。
+    /// @note 需要在业务线程池里完成响应时：在回调内 `auto ar = out.defer();`
+    ///       把 `ar` 交给业务线程，回调直接返回；业务线程通过 `ar->write/end`
+    ///       完成响应。io 线程不会被阻塞。
     /// @param[in]     out 响应写入器，**必须** 以 `out.end()` 结束。
     virtual void on_request(HttpRequest& req, ResponseWriter& out) = 0;
 
@@ -344,6 +433,11 @@ struct ServerConfig {
     /// @note 明文与 TLS **不能**在同一个 `HttpServer` 上共存；需要两者并存时
     ///       起两个 server（`local` 用不同端口，或一个 80 一个 443）。
     std::shared_ptr<const netmech::TlsConfig> tls;
+
+    /// 异步响应（`ResponseWriter::defer()`）从挂起到 `end()` / `abort()` 的
+    /// 最长等待时间，默认 60s。<=0 表示不做超时清理（不推荐）。
+    /// @note 追加在结构体末尾（ABI 变更，SHARED 使用方需重编）。
+    std::chrono::milliseconds async_timeout{60'000};
 };
 
 /// HTTP/1.1 服务端。

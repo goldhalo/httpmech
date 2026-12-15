@@ -156,7 +156,8 @@ nginx 与进程同机时配 `{"127.0.0.1"}`。
 | 对象 | 有效期 |
 |---|---|
 | `HttpRequest` / `HttpResponse` 里的视图 | 回调进入 → 回调返回 |
-| `ResponseWriter` | 同一次回调内，不能存 |
+| `ResponseWriter` | 同一次回调内，不能存；跨线程/跨回调用 `defer()` 返回的 `AsyncResponse` |
+| `AsyncResponse` | `defer()` 返回起 → `end()`/`abort()`（或析构自动 abort）；可在任意线程调用 |
 | `HttpRequest::user` | `before` 写入 → `after` 返回后随请求一起释放 |
 | `WebSocketSession` | 库持有 shared_ptr；`is_open()` 为 false 后 `send_*()` 全部返回 false |
 | `Router` 的路由表 | `HttpServer::start()` 之前注册完，运行期只读、不加锁 |
@@ -173,6 +174,7 @@ nginx 与进程同机时配 `{"127.0.0.1"}`。
 |---|---|---|
 | `idle_timeout` | 60 s | keep-alive 空闲多久关连接（= 参考实现的 keepaliveTimeOut） |
 | `header_timeout` | 10 s | 建连到"请求头收完"（= readTimeOut） |
+| `async_timeout` | 60 s | `ResponseWriter::defer()` 挂起等待业务线程完成的上限（<=0 关闭） |
 | `body_idle_timeout` | 30 s | 流式 body 两次收数据的最大间隔 |
 | `websocket.ping_interval` | 25 s | 主动 ping 间隔 |
 | `websocket.idle_timeout` | 120 s | 这么久没收到任何帧就断 |
@@ -359,6 +361,30 @@ nginx 与进程同机时配 `{"127.0.0.1"}`。
 32 的 DoS 防护、每段自带 `Content-Range`、顶层只带 multipart 的 Content-Type）；
 `If-Range` 严格区分 ETag 形式与 HTTP-date，不匹配的 ETag 一律判失败并忽略
 Range（RFC 9110 §13.1.5）。
+
+**阶段 5（已补）：异步响应句柄（业务线程完成响应）**
+
+- `ResponseWriter::defer()` 返回 `std::shared_ptr<AsyncResponse>`：
+  - 仅允许在 `on_request()` / `on_body_end()` 回调内调用一次；调用后原
+    `ResponseWriter` 失效，回调返回时库跳过 `finish_writer()`、发送 500 兜底与
+    `reset_for_next_request()`，并暂停读（`m_async_pending_flag`，与 provider 同款
+    暂停/恢复纪律，pipelining 下一条请求不会提前派发）；
+  - `defer()` 之前已设置的 status/header/body/provider 会快照进异步句柄；
+- `AsyncResponse` 持有影子状态（mutex 保护，任意线程可调）：
+  - `set_status/set_header/add_header/write/end/end_status/abort/set_body_provider`；
+  - 影子状态与连接解耦：`end()` 取快照后经 `Conn::post(..., false)` 投回连接
+    io 线程执行 `complete_async()`（严格排在当前回调之后，避免重入）；
+  - `complete_async()` 把快照写回 `m_writer`，设置 `ended=true` 后走原有
+    `finish_writer()`（若带 provider 则转入既有异步响应体状态机），随后
+    `maybe_resume_read()` 恢复读；如果同批已缓冲 pipelining 字节，先 `pump()` 再续读；
+  - `abort()` 投递 `abort_async()` → `close_now()`；未 `end/abort` 就析构句柄自动 abort；
+- 关闭/超时语义：
+  - `ServerConfig::async_timeout`（默认 60s，追加在结构体末尾）由 sweeper 检查；
+    超时或对端断开会 `close_now()`，`on_close()` 取消异步句柄并触发一次
+    `fire_completion(false)`（`after` 钩子不丢）；
+  - `check_idle()` 在异步挂起期间跳过 header/body/idle 超时判断；
+- `Router::on_request()` 的 `after` 快照/完成钩子无需改动：异步完成时
+  `finish_writer()`/`finish_provider()` 仍走同一个 `fire_completion()`。
 
 **仍不做**：gzip / 静态压缩（零外部依赖约定）、目录列表、真·sendfile / mmap
 零拷贝（已评估：分块投递的内存与拷贝开销足够低，平台映射代码收益有限）。

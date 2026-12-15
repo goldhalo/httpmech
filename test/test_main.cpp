@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <atomic>
 #include <cstring>
@@ -2641,6 +2642,309 @@ void test_static_file_large_e2e()
     fs::remove_all(dir, fec);
 }
 
+// =============================================================================
+//  异步响应（ResponseWriter::defer + AsyncResponse）：业务线程完成响应
+// =============================================================================
+void test_async_response_e2e()
+{
+    g_case = "async response e2e";
+    using namespace httpmech;
+
+    ServerConfig cfg;
+    cfg.local         = {"127.0.0.1", 0};
+    cfg.emit_date     = false;
+    cfg.server_name   = "httpmech-ut";
+    cfg.async_timeout = std::chrono::milliseconds{100};
+
+    std::atomic<int>           after_calls{0};
+    std::atomic<int>           after_status{0};
+    std::atomic<std::size_t>   after_bytes{0};
+    std::atomic<bool>          status_after_seen{false};
+    std::atomic<int>           timeout_after_calls{0};
+    std::shared_ptr<std::shared_ptr<AsyncResponse>> dangling_handle =
+        std::make_shared<std::shared_ptr<AsyncResponse>>();
+
+    struct Gate {
+        std::mutex              mu;
+        std::condition_variable cv;
+        bool                    armed   = false;
+        bool                    release = false;
+    };
+    auto gate = std::make_shared<Gate>();
+
+    auto router = std::make_shared<Router>();
+    router->get("/api/ping", [](const HttpRequest&, ResponseWriter& out) {
+        out.set_content_type("text/plain");
+        out.write("pong");
+        out.end();
+    });
+
+    // 普通异步响应：业务线程 30ms 后完成
+    router->get("/async", [](const HttpRequest&, ResponseWriter& out) {
+        auto ar = out.defer();
+        if (!ar) { out.end_status(Status::internal_error, "defer failed"); return; }
+        std::thread([ar]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds{30});
+            ar->set_content_type("text/plain");
+            ar->write("async-ok");
+            ar->end();
+        }).detach();
+    });
+
+    // 状态码 + 头 + end_status / 写入顺序
+    router->get("/async-status", [](const HttpRequest&, ResponseWriter& out) {
+        auto ar = out.defer();
+        if (!ar) { out.end_status(Status::internal_error, "defer failed"); return; }
+        std::thread([ar]() {
+            ar->set_status(201, "Created");
+            ar->set_header("X-Async", "yes");
+            ar->write("created");
+            ar->end();
+        }).detach();
+    });
+
+    // 异步句柄 + 已有 body provider 通道
+    router->get("/async-provider", [](const HttpRequest&, ResponseWriter& out) {
+        auto ar = out.defer();
+        if (!ar) { out.end_status(Status::internal_error, "defer failed"); return; }
+        std::thread([ar]() {
+            auto payload = std::make_shared<std::string>("provider-ok");
+            ar->set_content_type("application/octet-stream");
+            ar->set_body_provider(BodyProviderSpec{
+                payload->size(),
+                [payload](std::uint64_t off, std::size_t len, DataSink& sink) {
+                    if (off >= payload->size()) { return true; }
+                    const auto n = (std::min)(len,
+                        payload->size() - static_cast<std::size_t>(off));
+                    return sink.write(std::string_view{payload->data() + off, n});
+                }});
+            ar->end();
+        }).detach();
+    });
+
+    // 业务线程 abort：连接应被关闭且没有完整响应
+    router->get("/async-abort", [](const HttpRequest&, ResponseWriter& out) {
+        auto ar = out.defer();
+        if (!ar) { out.end_status(Status::internal_error, "defer failed"); return; }
+        std::thread([ar]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            ar->abort();
+        }).detach();
+    });
+
+    // 验证异步等待期间 io 线程没有被阻塞（真并发请求）
+    router->get("/async-gate", [gate](const HttpRequest&, ResponseWriter& out) {
+        auto ar = out.defer();
+        if (!ar) { out.end_status(Status::internal_error, "defer failed"); return; }
+        {
+            std::lock_guard<std::mutex> lk(gate->mu);
+            gate->armed = true;
+        }
+        gate->cv.notify_all();
+        std::thread([gate, ar]() {
+            std::unique_lock<std::mutex> lk(gate->mu);
+            gate->cv.wait(lk, [&] { return gate->release; });
+            lk.unlock();
+            ar->set_content_type("text/plain");
+            ar->write("gate-ok");
+            ar->end();
+        }).detach();
+    });
+
+    // 句柄不 end 也不 abort：由 async_timeout 关闭连接并触发未完成完成钩子
+    router->get("/async-never", [dangling_handle](const HttpRequest&, ResponseWriter& out) {
+        auto ar = out.defer();
+        if (!ar) { out.end_status(Status::internal_error, "defer failed"); return; }
+        *dangling_handle = ar;
+    });
+
+    // 客户端中途断开：句柄之后 end() 不应崩溃
+    router->get("/async-drop", [dangling_handle](const HttpRequest&, ResponseWriter& out) {
+        auto ar = out.defer();
+        if (!ar) { out.end_status(Status::internal_error, "defer failed"); return; }
+        *dangling_handle = ar;
+    });
+
+    router->after([&](const HttpRequest& req, const ResponseSummary& res) {
+        ++after_calls;
+        if (req.path == "/async-status") {
+            after_status.store(res.status);
+            after_bytes.store(res.body_bytes);
+            status_after_seen.store(true);
+        } else if (req.path == "/async-never") {
+            ++timeout_after_calls;
+        }
+    });
+
+    auto srv = HttpServer::create(cfg, router);
+    REQUIRE(srv != nullptr);
+    CHECK(!srv->start());
+    const std::uint16_t port = srv->local().port();
+    CHECK(port != 0);
+
+    auto recv_to_eof = [](int fd) {
+        std::string out;
+        char buf[4096];
+        for (;;) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) { break; }
+            out.append(buf, static_cast<std::size_t>(n));
+        }
+        return out;
+    };
+
+    // 1) 基础异步响应 + keep-alive 复用
+    {
+        const int fd = tcp_connect("127.0.0.1", port);
+        REQUIRE(fd >= 0);
+        const std::string r1 = tcp_roundtrip(
+            fd, "GET /async HTTP/1.1\r\nHost: t\r\n\r\n");
+        CHECK(r1.rfind("HTTP/1.1 200 OK", 0) == 0);
+        CHECK(r1.find("async-ok") != std::string::npos);
+        const std::string r2 = tcp_roundtrip(
+            fd, "GET /api/ping HTTP/1.1\r\nHost: t\r\n\r\n");
+        CHECK(r2.rfind("HTTP/1.1 200 OK", 0) == 0);
+        CHECK(r2.find("pong") != std::string::npos);
+        ::close(fd);
+    }
+
+    // 2) 状态/头/body 与 after 摘要
+    {
+        const int fd = tcp_connect("127.0.0.1", port);
+        REQUIRE(fd >= 0);
+        const std::string r = tcp_roundtrip(
+            fd, "GET /async-status HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        ::close(fd);
+        CHECK(r.rfind("HTTP/1.1 201 Created", 0) == 0);
+        CHECK(r.find("X-Async: yes") != std::string::npos);
+        CHECK(r.find("created") != std::string::npos);
+        for (int i = 0; i < 200 && !status_after_seen.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        }
+        CHECK(status_after_seen.load());
+        CHECK_EQ(after_status.load(), 201);
+        CHECK_EQ(after_bytes.load(), std::size_t{7});
+    }
+
+    // 3) 异步句柄接 body provider
+    {
+        const int fd = tcp_connect("127.0.0.1", port);
+        REQUIRE(fd >= 0);
+        const std::string r = tcp_roundtrip(
+            fd, "GET /async-provider HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        ::close(fd);
+        CHECK(r.rfind("HTTP/1.1 200 OK", 0) == 0);
+        CHECK(r.find("provider-ok") != std::string::npos);
+    }
+
+    // 4) async wait 不占用 io 线程：gate 释放前，另一条连接上的 ping 必须返回
+    {
+        gate->armed = false;
+        gate->release = false;
+        const int fd_gate = tcp_connect("127.0.0.1", port);
+        REQUIRE(fd_gate >= 0);
+        const std::string req =
+            "GET /async-gate HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        CHECK(::send(fd_gate, req.data(), req.size(), 0) > 0);
+        {
+            std::unique_lock<std::mutex> lk(gate->mu);
+            gate->cv.wait_for(lk, std::chrono::milliseconds{1000},
+                              [&] { return gate->armed; });
+            CHECK(gate->armed);
+        }
+        const int fd_ping = tcp_connect("127.0.0.1", port);
+        REQUIRE(fd_ping >= 0);
+        const std::string pong = tcp_roundtrip(
+            fd_ping, "GET /api/ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        ::close(fd_ping);
+        CHECK(pong.find("pong") != std::string::npos);
+
+        {
+            std::lock_guard<std::mutex> lk(gate->mu);
+            gate->release = true;
+        }
+        gate->cv.notify_all();
+        const std::string r = recv_to_eof(fd_gate);
+        ::close(fd_gate);
+        CHECK(r.rfind("HTTP/1.1 200 OK", 0) == 0);
+        CHECK(r.find("gate-ok") != std::string::npos);
+    }
+
+    // 5) abort：无响应体，连接被关闭
+    {
+        const int before_after = after_calls.load();
+        const int fd = tcp_connect("127.0.0.1", port);
+        REQUIRE(fd >= 0);
+        const std::string r = tcp_roundtrip(
+            fd, "GET /async-abort HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        ::close(fd);
+        CHECK(r.find("HTTP/1.1 200") == std::string::npos);
+        for (int i = 0; i < 200 && after_calls.load() == before_after; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        }
+        CHECK(after_calls.load() > before_after);
+        const int mid = after_calls.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds{30});
+        CHECK_EQ(after_calls.load(), mid);   // 完成钩子恰好一次
+    }
+
+    // 6) 客户端断开后句柄再 end 不崩溃，且不误发
+    {
+        const int fd = tcp_connect("127.0.0.1", port);
+        REQUIRE(fd >= 0);
+        const std::string req =
+            "GET /async-drop HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        CHECK(::send(fd, req.data(), req.size(), 0) > 0);
+        for (int i = 0; i < 200 && !*dangling_handle; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        }
+        REQUIRE(*dangling_handle != nullptr);
+        ::close(fd);
+        std::this_thread::sleep_for(std::chrono::milliseconds{30});
+        CHECK((*dangling_handle)->write("late"));
+        (*dangling_handle)->end();
+        (*dangling_handle)->write("after-end");
+        (*dangling_handle)->end();
+        dangling_handle->reset();
+    }
+
+    // 8) 同一连接 pipelining：异步响应期间下一条请求不得提前派发，完成后按序回复
+    {
+        const int fd = tcp_connect("127.0.0.1", port);
+        REQUIRE(fd >= 0);
+        const std::string reqs =
+            "GET /async HTTP/1.1\r\nHost: t\r\n\r\n"
+            "GET /api/ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        CHECK(::send(fd, reqs.data(), reqs.size(), 0) > 0);
+        const std::string r = recv_to_eof(fd);
+        ::close(fd);
+        const auto p1 = r.find("async-ok");
+        const auto p2 = r.find("pong");
+        CHECK(p1 != std::string::npos);
+        CHECK(p2 != std::string::npos);
+        CHECK(p1 != std::string::npos && p2 != std::string::npos && p1 < p2);
+    }
+
+    // 7) 超时清理：挂起不完成的异步响应在 async_timeout 后断连并触发完成钩子
+    {
+        const int fd = tcp_connect("127.0.0.1", port);
+        REQUIRE(fd >= 0);
+        const std::string req =
+            "GET /async-never HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        CHECK(::send(fd, req.data(), req.size(), 0) > 0);
+        const std::string r = recv_to_eof(fd);
+        ::close(fd);
+        CHECK(r.empty() || r.find("HTTP/1.1 200") == std::string::npos);
+        for (int i = 0; i < 400 && timeout_after_calls.load() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        }
+        CHECK_EQ(timeout_after_calls.load(), 1);
+        dangling_handle->reset();
+    }
+
+    srv->stop();
+}
+
 #endif // !_WIN32
 
 } // namespace
@@ -2680,6 +2984,7 @@ int main()
         {"static file utils",   test_static_file_utils},
 #if !defined(_WIN32)
         {"body provider e2e",   test_body_provider_e2e},
+        {"async response e2e",  test_async_response_e2e},
         {"static file e2e",     test_static_file_e2e},
         {"static file large e2e", test_static_file_large_e2e},
         {"server e2e",          test_server_e2e},

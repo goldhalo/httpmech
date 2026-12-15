@@ -164,6 +164,46 @@ curl -i -X POST --data 'hello' http://127.0.0.1:8080/api/echo -H 'Authorization:
 wscat -c ws://127.0.0.1:8080/ws/echo        # WebSocket 回显
 ```
 
+### 异步响应：业务线程池完成响应
+
+`on_request` 回调运行在连接的 io 线程上，**不要在里面阻塞**。需要查库/写文件/等下游时，
+在回调内调用 `out.defer()` 取得 `AsyncResponse` 句柄，把句柄交给业务线程池后立即返回；
+业务线程算完后用 `set_status/set_header/write/end` 完成响应（`AsyncResponse` 方法可从
+任意线程调用，内部投递回连接 io 线程发送）：
+
+```cpp
+auto pool = std::make_shared<netmech::WorkerPool>();   // 或自己的线程池
+
+router->get("/api/report", [pool](const httpmech::HttpRequest& req,
+                                  httpmech::ResponseWriter& out) {
+    auto ar = out.defer();                 // 接管本次响应；失败返回 nullptr
+    if (!ar) { out.end_status(httpmech::Status::internal_error, "defer failed"); return; }
+    const std::string path{req.path};
+    pool->post([ar, path]() {
+        const std::string body = build_report(path);   // 慢业务，不占 io 线程
+        ar->set_content_type("application/json");
+        ar->set_header("Cache-Control", "no-store");
+        ar->write(body);
+        ar->end();
+    });
+});
+```
+
+语义与边界：
+
+- `defer()` 仅可在 `on_request()` / `on_body_end()` 内调用；同一请求只能调用一次。
+  调用后本次回调返回时库不会自动发送响应/补 500/复位连接，并暂停读取下一条请求
+  （pipelining 不会提前派发）。
+- `defer()` 之前已设置的 status/header/body/provider 会带入异步句柄；之后原
+  `ResponseWriter` 的方法全部忽略，只能使用返回的句柄。
+- `AsyncResponse::end()` / `abort()` 幂等；未 `end/abort` 就析构句柄会自动 `abort()`（关连接）。
+- 异步挂起时间受 `ServerConfig::async_timeout`（默认 60s）限制；超时或客户端断开时
+  连接被关闭，并触发一次 `ok=false` 的完成钩子（`after` 仍能收到摘要）。
+- 可配合已有的异步响应体通道：`ar->set_body_provider(...)` 后再 `ar->end()`，
+  大响应/流式输出仍在 io 线程按块驱动、带背压。
+- `after` 钩子由「响应真正完成」事件驱动，异步响应下 `status/body_bytes/elapsed` 仍是准确值。
+  响应结束/失败后恢复读，并继续处理同一批缓冲里的 pipelining 请求。
+
 ### 只想要 HTTP、不要路由表
 
 `Router` 只是一个现成的 `RequestHandler` 实现。要自己接管所有请求，
