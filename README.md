@@ -1,5 +1,7 @@
 # httpmech
 
+简体中文 | [English](README.en.md)
+
 [![CI](https://github.com/goldhalo/httpmech/actions/workflows/ci.yml/badge.svg)](https://github.com/goldhalo/httpmech/actions/workflows/ci.yml)
 
 **HTTP/1.1 与 WebSocket 的服务端协议层**，基于 [netmech](../netmech) 的 TCP。
